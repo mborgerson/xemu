@@ -326,20 +326,39 @@ int qemu_timeout_ns_to_ms(int64_t ns)
 }
 
 
-#if defined(XBOX) && defined(CONFIG_DARWIN)
+#if defined(XBOX) && (defined(CONFIG_DARWIN) || defined(_WIN32))
 /*
- * Ordinary sleeps on macOS are coalesced, and return late by about half of
- * the time asked for. A kqueue timer marked critical is only late by tens
- * of microseconds. Sleep on one until shortly before a deadline and leave
- * the remainder to be busy-waited.
+ * Sleep on a timer until shortly before a deadline and leave the remainder
+ * to be busy-waited.
  *
  * How long before the deadline to wake up follows how late the timer has
  * recently been. Where it cannot be relied on, this degrades to busy-waiting
  * all the way.
  */
+#ifdef CONFIG_DARWIN
 #define XBOX_SLEEP_MARGIN_MIN_NS 100000
+#else
+#define XBOX_SLEEP_MARGIN_MIN_NS 600000
+#endif
 #define XBOX_SLEEP_MARGIN_MAX_NS 1250000
 
+/* Keep a decaying maximum of the lateness, with some headroom. */
+static int64_t xbox_sleep_margin_update(int64_t margin, int64_t late)
+{
+    late = MAX(late + late / 4, XBOX_SLEEP_MARGIN_MIN_NS);
+    if (late > margin) {
+        return MIN(late, XBOX_SLEEP_MARGIN_MAX_NS);
+    }
+    return margin - (margin - late) / 64;
+}
+#endif
+
+#if defined(XBOX) && defined(CONFIG_DARWIN)
+/*
+ * Ordinary sleeps on macOS are coalesced, and return late by about half of
+ * the time asked for. A kqueue timer marked critical is only late by tens
+ * of microseconds.
+ */
 typedef struct XboxSleepState {
     bool initialized;
     int kq;
@@ -385,14 +404,138 @@ static void xbox_sleep_before(int64_t now, int64_t end)
         return;
     }
 
-    /* Keep a decaying maximum of the lateness, with some headroom. */
     late = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - target;
-    late = MAX(late + late / 4, XBOX_SLEEP_MARGIN_MIN_NS);
-    if (late > s->margin) {
-        s->margin = MIN(late, XBOX_SLEEP_MARGIN_MAX_NS);
-    } else {
-        s->margin -= (s->margin - late) / 64;
+    s->margin = xbox_sleep_margin_update(s->margin, late);
+}
+#endif
+
+#if defined(XBOX) && defined(_WIN32)
+/*
+ * On Windows, sleep on a high resolution waitable timer. These exist from
+ * Windows 10 version 1803; where one cannot be created, busy-wait all the
+ * way as before.
+ *
+ * By the measurements others have published, such a timer expires only on a
+ * tick of a clock of about 0.5 ms, and not before the time asked for. So it
+ * can be most of a tick late however little margin is left, and it is on
+ * time only if the margin reaches back to the last tick before the deadline.
+ * Hence the minimum margin of a tick and some. With a smaller minimum, the
+ * margin would follow the lateness down until it is too small, miss the
+ * deadline by the rest of a tick, and start over.
+ *
+ * The timer is waited for together with the caller's handles, so anything
+ * else that becomes ready ends the sleep.
+ */
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+/* Ends the sleep if the timer does not. The timer is never set this long. */
+#define XBOX_SLEEP_BACKSTOP_MS 2
+
+typedef struct XboxSleepState {
+    bool initialized;
+    HANDLE timer;
+    int64_t margin;
+    Notifier atexit;
+} XboxSleepState;
+
+static __thread XboxSleepState xbox_sleep_state;
+
+static void xbox_sleep_atexit(Notifier *n, void *unused)
+{
+    XboxSleepState *s = container_of(n, XboxSleepState, atexit);
+
+    if (s->timer) {
+        CloseHandle(s->timer);
     }
+}
+
+/*
+ * Returns true if something other than the timer ended the sleep. In that
+ * case there is no more waiting to do: @fds have been polled, and @ret is
+ * what g_poll() returns for them.
+ */
+static bool xbox_sleep_before(GPollFD *fds, guint nfds, int64_t now,
+                              int64_t end, int *ret)
+{
+    XboxSleepState *s = &xbox_sleep_state;
+    GPollFD pfds[MAXIMUM_WAIT_OBJECTS];
+    LARGE_INTEGER due;
+    int64_t target;
+    guint n, i;
+    int ready;
+
+    if (!s->initialized) {
+        s->initialized = true;
+        s->timer = CreateWaitableTimerExW(NULL, NULL,
+                                          CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                          TIMER_ALL_ACCESS);
+        s->margin = XBOX_SLEEP_MARGIN_MIN_NS;
+        s->atexit.notify = xbox_sleep_atexit;
+        qemu_thread_atexit_add(&s->atexit);
+    }
+
+    target = end - s->margin;
+    if (!s->timer || target <= now) {
+        /* Not sleeping this time. Forget past lateness gradually. */
+        s->margin = MAX(s->margin - s->margin / 64, XBOX_SLEEP_MARGIN_MIN_NS);
+        return false;
+    }
+
+    /*
+     * A negative due time is relative, in units of 100 ns. Setting the timer
+     * also makes it nonsignaled, if an earlier sleep left it signaled.
+     */
+    due.QuadPart = MIN(-(target - now) / 100, -1);
+    if (!SetWaitableTimer(s->timer, &due, 0, NULL, NULL, FALSE)) {
+        return false;
+    }
+
+    /*
+     * g_poll() takes up to MAXIMUM_WAIT_OBJECTS handles without resorting to
+     * threads or leaving some out. The timer is one of them. Any of the
+     * caller's that do not fit are not watched during the sleep, as none were
+     * before.
+     */
+    pfds[0].fd = (DWORD_PTR)s->timer;
+    pfds[0].events = G_IO_IN;
+    pfds[0].revents = 0;
+    n = MIN(nfds, MAXIMUM_WAIT_OBJECTS - 1);
+    for (i = 0; i < n; i++) {
+        pfds[i + 1] = fds[i];
+        pfds[i + 1].revents = 0;
+    }
+    ready = g_poll(pfds, n + 1, XBOX_SLEEP_BACKSTOP_MS);
+    now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+
+    if (pfds[0].revents) {
+        ready--;
+        s->margin = xbox_sleep_margin_update(s->margin, now - target);
+    } else {
+        CancelWaitableTimer(s->timer);
+        if (ready == 0 && now >= target) {
+            /* The timer has not expired when it should have. */
+            s->margin = xbox_sleep_margin_update(s->margin, now - target);
+        }
+    }
+    if (ready <= 0) {
+        return false;
+    }
+
+    /*
+     * Something else is ready. Having been waited for, an auto-reset event or
+     * a semaphore is no longer signaled and will not be found again, so add
+     * what the wait found to what there is to find now.
+     */
+    *ret = g_poll(fds, nfds, 0);
+    for (i = 0; i < n && *ret >= 0; i++) {
+        if (pfds[i + 1].revents && !fds[i].revents) {
+            fds[i].revents = pfds[i + 1].revents;
+            (*ret)++;
+        }
+    }
+    return true;
 }
 #endif
 
@@ -430,6 +573,14 @@ int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
         int64_t end = now + timeout;
 #ifdef CONFIG_DARWIN
         xbox_sleep_before(now, end);
+        now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+#endif
+#ifdef _WIN32
+        int ret;
+
+        if (xbox_sleep_before(fds, nfds, now, end, &ret)) {
+            return ret;
+        }
         now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
 #endif
         while (now < end) {
