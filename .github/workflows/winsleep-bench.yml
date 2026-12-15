@@ -1,0 +1,36 @@
+# TEST ONLY, not for merging. Builds the standalone Windows sleep benchmark.
+name: Windows sleep benchmark
+
+on:
+  push:
+    branches:
+      - test/main-loop-busy-wait-win32
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build benchmark
+    runs-on: ubuntu-24.04
+    steps:
+    - name: Clone tree
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      with:
+        sparse-checkout: test-only
+    - name: Install compiler
+      run: |
+        sudo apt-get -qy update
+        sudo apt-get -qy install gcc-mingw-w64-x86-64
+    - name: Compile
+      run: |
+        mkdir out
+        x86_64-w64-mingw32-gcc --version
+        x86_64-w64-mingw32-gcc -O2 -Wall -static \
+          -o out/winsleep_bench.exe test-only/winsleep_bench.c
+    - name: Upload benchmark
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v4
+      with:
+        name: winsleep-bench-x86_64
+        path: out
