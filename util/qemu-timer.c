@@ -338,7 +338,9 @@ int qemu_timeout_ns_to_ms(int64_t ns)
 #ifdef CONFIG_DARWIN
 #define XBOX_SLEEP_MARGIN_MIN_NS 100000
 #else
-#define XBOX_SLEEP_MARGIN_MIN_NS 600000
+/* TEST ONLY: XEMU_SLEEP_MARGIN_MIN_US in the environment replaces this. */
+static int64_t xbox_sleep_margin_min_ns = 600000;
+#define XBOX_SLEEP_MARGIN_MIN_NS xbox_sleep_margin_min_ns
 #endif
 #define XBOX_SLEEP_MARGIN_MAX_NS 1250000
 
@@ -452,6 +454,157 @@ static void xbox_sleep_atexit(Notifier *n, void *unused)
 }
 
 /*
+ * TEST ONLY, not for merging. Every few seconds, print to stderr what the
+ * waits for near deadlines in qemu_poll_ns() did, for the thread calling it.
+ *
+ * Environment, read once per thread:
+ *   XEMU_SLEEP_DISABLE=1          never sleep: the busy-wait as it was
+ *   XEMU_SLEEP_MARGIN_MIN_US=n    minimum margin, instead of 600
+ *   XEMU_SLEEP_STATS_SECS=n       seconds between reports, instead of 5
+ */
+#define XBOX_SLEEP_STATS_MAX 131072
+
+typedef struct XboxSleepStats {
+    int64_t period;      /* ns between reports */
+    int64_t t0;          /* when this interval began */
+    int64_t cpu0;        /* CPU time of the thread then, ns */
+    uint64_t deadlines;  /* waits that ran to their deadline */
+    uint64_t late100;    /* of those, over more than 100 us after it */
+    uint64_t others;     /* waits ended early by another handle */
+    uint64_t sleeps;     /* waits for the timer */
+    uint64_t timer;      /* of those, ended by the timer */
+    uint64_t backstops;  /* ended by the backstop, after the target */
+    uint64_t cut;        /* ended before the target by neither: APC, error */
+    int64_t spin_ns;     /* time busy-waited */
+    int64_t sleep_ns;    /* time in the wait for the timer */
+    uint32_t n_late;
+    uint32_t n_tlate;
+    int32_t *late;       /* ns from the deadline to the end of the wait */
+    int32_t *tlate;      /* ns from the timer's target to waking up */
+} XboxSleepStats;
+
+static __thread XboxSleepStats xbox_sleep_stats;
+
+static int64_t xbox_sleep_stats_cpu_ns(void)
+{
+    FILETIME created, exited, kernel, user;
+    ULARGE_INTEGER k, u;
+
+    if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel,
+                        &user)) {
+        return 0;
+    }
+    k.LowPart = kernel.dwLowDateTime;
+    k.HighPart = kernel.dwHighDateTime;
+    u.LowPart = user.dwLowDateTime;
+    u.HighPart = user.dwHighDateTime;
+    return (int64_t)(k.QuadPart + u.QuadPart) * 100;
+}
+
+static int xbox_sleep_stats_cmp(const void *a, const void *b)
+{
+    int32_t x = *(const int32_t *)a, y = *(const int32_t *)b;
+
+    return (x > y) - (x < y);
+}
+
+/* Sorts @v. Prints the median, the 99th percentile and the maximum in us. */
+static void xbox_sleep_stats_dist(const char *what, int32_t *v, uint32_t n)
+{
+    if (!n) {
+        fprintf(stderr, "%s -", what);
+        return;
+    }
+    qsort(v, n, sizeof(*v), xbox_sleep_stats_cmp);
+    fprintf(stderr, "%s p50 %.1f p99 %.1f max %.1f us", what, v[n / 2] / 1e3,
+            v[(uint64_t)n * 99 / 100] / 1e3, v[n - 1] / 1e3);
+}
+
+static void xbox_sleep_stats_init(XboxSleepState *s)
+{
+    XboxSleepStats *st = &xbox_sleep_stats;
+    const char *e;
+
+    e = getenv("XEMU_SLEEP_MARGIN_MIN_US");
+    if (e && atoi(e) > 0) {
+        xbox_sleep_margin_min_ns = MIN(atoi(e) * 1000LL,
+                                       XBOX_SLEEP_MARGIN_MAX_NS);
+        s->margin = xbox_sleep_margin_min_ns;
+    }
+    e = getenv("XEMU_SLEEP_DISABLE");
+    if (e && atoi(e) && s->timer) {
+        CloseHandle(s->timer);
+        s->timer = NULL;
+        fprintf(stderr, "xbox-sleep: disabled by XEMU_SLEEP_DISABLE\n");
+    } else {
+        fprintf(stderr, "xbox-sleep: high resolution timer %s, minimum "
+                "margin %" PRId64 " us\n",
+                s->timer ? "created" : "NOT available (busy-waiting)",
+                xbox_sleep_margin_min_ns / 1000);
+    }
+    e = getenv("XEMU_SLEEP_STATS_SECS");
+    st->period = (e && atoi(e) > 0 ? atoi(e) : 5) * 1000000000LL;
+    st->late = g_new(int32_t, XBOX_SLEEP_STATS_MAX);
+    st->tlate = g_new(int32_t, XBOX_SLEEP_STATS_MAX);
+    st->t0 = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    st->cpu0 = xbox_sleep_stats_cpu_ns();
+    fflush(stderr);
+}
+
+static void xbox_sleep_stats_report(int64_t now)
+{
+    XboxSleepStats *st = &xbox_sleep_stats;
+    double wall = now - st->t0;
+    int64_t cpu;
+
+    if (!st->late || now - st->t0 < st->period) {
+        return;
+    }
+    cpu = xbox_sleep_stats_cpu_ns();
+    fprintf(stderr, "xbox-sleep: %.2f s: %" PRIu64 " deadlines, ", wall / 1e9,
+            st->deadlines);
+    xbox_sleep_stats_dist("late", st->late, st->n_late);
+    fprintf(stderr, ", >100us %.3f%%; spin %.1f%% of wall, thread cpu %.1f%%; "
+            "margin %" PRId64 " us; %" PRIu64 " sleeps (%.1f%% of wall): "
+            "timer %" PRIu64 ", backstop %" PRIu64 ", cut short %" PRIu64 ", ",
+            st->deadlines ? 100.0 * st->late100 / st->deadlines : 0.0,
+            100.0 * st->spin_ns / wall, 100.0 * (cpu - st->cpu0) / wall,
+            xbox_sleep_state.margin / 1000, st->sleeps,
+            100.0 * st->sleep_ns / wall, st->timer, st->backstops, st->cut);
+    xbox_sleep_stats_dist("timer late", st->tlate, st->n_tlate);
+    fprintf(stderr, "; %" PRIu64 " waits ended by another handle%s\n",
+            st->others,
+            st->deadlines > XBOX_SLEEP_STATS_MAX ? " (samples truncated)" : "");
+    fflush(stderr);
+
+    st->deadlines = st->late100 = st->others = 0;
+    st->sleeps = st->timer = st->backstops = st->cut = 0;
+    st->spin_ns = st->sleep_ns = 0;
+    st->n_late = st->n_tlate = 0;
+    /* Leave the time spent printing out of the next interval. */
+    st->t0 = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    st->cpu0 = xbox_sleep_stats_cpu_ns();
+}
+
+/* A wait ran to its deadline @end; it busy-waited from @spin_start to @now. */
+static void xbox_sleep_stats_deadline(int64_t spin_start, int64_t now,
+                                      int64_t end)
+{
+    XboxSleepStats *st = &xbox_sleep_stats;
+
+    if (!st->late) {
+        return;
+    }
+    st->deadlines++;
+    st->late100 += now - end > 100000;
+    st->spin_ns += now - spin_start;
+    if (st->n_late < XBOX_SLEEP_STATS_MAX) {
+        st->late[st->n_late++] = MIN(now - end, INT32_MAX);
+    }
+    xbox_sleep_stats_report(now);
+}
+
+/*
  * Returns true if something other than the timer ended the sleep. In that
  * case there is no more waiting to do: @fds have been polled, and @ret is
  * what g_poll() returns for them.
@@ -474,6 +627,7 @@ static bool xbox_sleep_before(GPollFD *fds, guint nfds, int64_t now,
         s->margin = XBOX_SLEEP_MARGIN_MIN_NS;
         s->atexit.notify = xbox_sleep_atexit;
         qemu_thread_atexit_add(&s->atexit);
+        xbox_sleep_stats_init(s);
     }
 
     target = end - s->margin;
@@ -507,7 +661,21 @@ static bool xbox_sleep_before(GPollFD *fds, guint nfds, int64_t now,
         pfds[i + 1].revents = 0;
     }
     ready = g_poll(pfds, n + 1, XBOX_SLEEP_BACKSTOP_MS);
+    xbox_sleep_stats.sleep_ns -= now;
     now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    xbox_sleep_stats.sleep_ns += now;
+    xbox_sleep_stats.sleeps++;
+    if (pfds[0].revents) {
+        xbox_sleep_stats.timer++;
+        if (xbox_sleep_stats.n_tlate < XBOX_SLEEP_STATS_MAX) {
+            xbox_sleep_stats.tlate[xbox_sleep_stats.n_tlate++] =
+                MIN(now - target, INT32_MAX);
+        }
+    } else if (ready == 0 && now >= target) {
+        xbox_sleep_stats.backstops++;
+    } else if (ready <= 0) {
+        xbox_sleep_stats.cut++;
+    }
 
     if (pfds[0].revents) {
         ready--;
@@ -535,6 +703,8 @@ static bool xbox_sleep_before(GPollFD *fds, guint nfds, int64_t now,
             (*ret)++;
         }
     }
+    xbox_sleep_stats.others++;
+    xbox_sleep_stats_report(now);
     return true;
 }
 #endif
@@ -577,15 +747,20 @@ int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
 #endif
 #ifdef _WIN32
         int ret;
+        int64_t spin_start;
 
         if (xbox_sleep_before(fds, nfds, now, end, &ret)) {
             return ret;
         }
         now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        spin_start = now;
 #endif
         while (now < end) {
             now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
         }
+#ifdef _WIN32
+        xbox_sleep_stats_deadline(spin_start, now, end);
+#endif
         timeout = 0;
     }
 #endif
